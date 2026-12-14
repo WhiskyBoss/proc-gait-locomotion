@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>程序化步態運動 · Procedural Gait Locomotion</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#0e1a14;color:#e9f5ec}
+header{padding:20px 16px 8px;max-width:1100px;margin:auto}h1{margin:0;font-size:clamp(24px,5vw,40px)}h1 span{color:#7fe3a0;font-size:.55em;display:block;letter-spacing:.08em}
+.sub{color:#a9c9b2;line-height:1.6}.wrap{max-width:1100px;margin:auto;padding:12px 16px 24px;display:grid;gap:14px}
+@media(min-width:860px){.wrap{grid-template-columns:290px 1fr}}
+.card{background:#16281c;border:1px solid #2a4a33;border-radius:16px;padding:16px}
+label{display:block;font-size:14px;margin:12px 0 4px}input[type=range],select{width:100%;padding:8px;border-radius:8px}output{color:#ffd27a;font-weight:700}
+button{background:#2fbf71;border:0;border-radius:10px;padding:11px 16px;font-weight:800;cursor:pointer;color:#06240f;margin:8px 4px 0 0}
+button.alt{background:#22402c;color:#dff5e4}canvas{width:100%;height:auto;display:block;background:#0b2016;border-radius:12px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px}.stat{background:#102015;border-radius:12px;padding:10px}.stat b{display:block;font-size:19px;color:#ffd27a}
+footer{max-width:1100px;margin:auto;padding:0 16px 28px;color:#8fb098;font-size:13px;line-height:1.7}
+.badge{display:inline-block;background:#1e4630;color:#a7efc0;border-radius:999px;padding:2px 9px;font-size:12px}
+</style></head><body>
+<header><h1>程序化步態運動<span>PROCEDURAL GAIT LOCOMOTION</span></h1>
+<p class="sub">沒有預錄動畫：每條腿依步態相位偏移決定支撐／擺動，落腳點以速度預測（Raibert 式啟發）規劃在不平地形上，擺動軌跡抬腳越障，兩節 IK 即時解出膝／肘關節。切換步態看落腳圖（footfall diagram）如何改變。<span class="badge">教學模型 · 地形為示意</span></p></header>
+<div class="wrap">
+<section class="card"><h2>參數控制</h2>
+<label>身體型態</label><select id="body"><option value="quad">四足</option><option value="biped">雙足</option></select>
+<label>步態</label><select id="gait"></select>
+<label>速度 <output id="oSpeed"></output> m/s</label><input id="speed" type="range" min="0" max="4" step="0.2" value="1.6">
+<label>步頻 <output id="oFreq"></output> Hz</label><input id="freq" type="range" min="0.6" max="3" step="0.1" value="1.6">
+<label>地形粗糙度 <output id="oRough"></output></label><input id="rough" type="range" min="0" max="1" step="0.05" value="0.45">
+<label>抬腳高度 <output id="oLift"></output> m</label><input id="lift" type="range" min="0.05" max="0.6" step="0.05" value="0.25">
+<button id="play">⏸ 暫停</button><button id="stepBtn" class="alt">單步 0.1s</button>
+<p class="sub">支撐相（duty factor）內腳掌釘在地面、身體前進；擺動相腳掌以拋物線移向預測落腳點。速度越快，落腳點越往前預測，避免被地形絆倒。</p>
+</section>
+<main style="display:grid;gap:14px;align-content:start">
+<section class="card"><canvas id="scene" width="780" height="430"></canvas></section>
+<section class="card"><h2>落腳圖（橫軸時間，色塊=支撐相）</h2><canvas id="footfall" width="780" height="170"></canvas></section>
+<section class="card"><div class="stats" id="stats"></div></section>
+</main></div>
+<footer>免責聲明：本網站為非營利教育用途之教學模型，地形、骨骼比例與步態參數皆為示意／範例，簡化了動力學、平衡控制與肌肉模型，不構成機器人或生物力學專業建議。</footer>
+<script>
+"use strict";
+function clamp(v,a,b){return Math.min(b,Math.max(a,v))}
+// Deterministic uneven terrain height (m) at world x.
+function terrainHeight(x,rough){
+  rough=rough==null?0.45:rough;
+  return rough*(0.32*Math.sin(x*0.55)+0.18*Math.sin(x*1.35+1.7)+0.08*Math.sin(x*3.1+0.4));
+}
+// Phase offsets per leg. Quad order: LF, RF, LH, RH. Biped: L, R.
+var GAITS={
+  quad:{walk:{name:"行走 Walk",offsets:[0,0.5,0.25,0.75],duty:0.75},
+        trot:{name:"小跑 Trot（對角同步）",offsets:[0,0.5,0.5,0],duty:0.5},
+        pace:{name:"側對步 Pace（同側同步）",offsets:[0,0.5,0,0.5],duty:0.5},
+        gallop:{name:"奔跑 Gallop",offsets:[0,0.12,0.55,0.67],duty:0.35},
+        bound:{name:"跳躍 Bound",offsets:[0,0,0.5,0.5],duty:0.4}},
+  biped:{walk:{name:"行走 Walk",offsets:[0,0.5],duty:0.62},
+         run:{name:"跑步 Run（有騰空相）",offsets:[0,0.5],duty:0.35},
+         march:{name:"高抬腿 March",offsets:[0,0.5],duty:0.55}}
+};
+var LEG_NAMES={quad:["左前 LF","右前 RF","左後 LH","右後 RH"],biped:["左腿 L","右腿 R"]};
+// Given global phase and leg offset: stance progress or swing progress.
+function phaseState(phase,offset,duty){
+  var p=((phase+offset)%1+1)%1;
+  if(p<duty)return{stance:true,p:p,progress:p/duty};
+  return{stance:false,p:p,progress:(p-duty)/(1-duty)};
+}
+// Raibert-style foothold: neutral point under hip + velocity * half stance time.
+function planFootstep(hipX,velX,stanceDuration,rough){
+  var x=hipX+velX*stanceDuration*0.5;
+  return{x:x,y:terrainHeight(x,rough)};
+}
+// Swing trajectory: smoothstep horizontal, parabolic lift, terrain-aware endpoints.
+function swingPos(from,to,t,lift){
+  var s=t*t*(3-2*t);
+  return{x:from.x+(to.x-from.x)*s,
+         y:from.y+(to.y-from.y)*s+4*lift*t*(1-t)};
+}
+// Analytic two-bone IK. Returns knee position; bend=+1 knee forward, -1 backward.
+function twoBoneIK(hip,foot,l1,l2,bend){
+  var dx=foot.x-hip.x,dy=foot.y-hip.y,d=Math.hypot(dx,dy);
+  var maxD=l1+l2-1e-6,minD=Math.abs(l1-l2)+1e-6,dc=clamp(d,minD,maxD);
+  var a=(l1*l1-l2*l2+dc*dc)/(2*dc),h=Math.sqrt(Math.max(0,l1*l1-a*a));
+  var ux=dx/(d||1),uy=dy/(d||1);
+  var mx=hip.x+ux*a,my=hip.y+uy*a;
+  return{knee:{x:mx-uy*h*(bend||1),y:my+ux*h*(bend||1)},
+         foot:{x:hip.x+ux*dc,y:hip.y+uy*dc},reach:dc/(l1+l2),clamped:d>maxD};
+}
+function createState(body,gait){
+  var g=GAITS[body][gait],legs=g.offsets.map(function(off,i){
+    return{offset:off,foot:{x:0,y:0},from:{x:0,y:0},to:{x:0,y:0},wasStance:true,steps:0}});
+  return{body:body,gait:gait,time:0,phase:0,bodyX:0,legs:legs,steps:0};
+}
+// Advance simulation dt seconds. params:{speed,freq,rough,lift}
+function stepSim(state,dt,p){
+  var g=GAITS[state.body][state.gait];
+  state.time+=dt;state.phase=(state.phase+p.freq*dt)%1;state.bodyX+=p.speed*dt;
+  var stanceDur=g.duty/p.freq;
+  var hipOffsets=state.body==="quad"?[0.55,0.55,-0.55,-0.55]:[0,0];
+  state.legs.forEach(function(leg,i){
+    var hipX=state.bodyX+hipOffsets[i],st=phaseState(state.phase,leg.offset,g.duty);
+    if(st.stance&&!leg.wasStance){ // touchdown: plant at planned foothold
+      leg.foot={x:leg.to.x,y:terrainHeight(leg.to.x,p.rough)};leg.steps++;state.steps++;
+    }
+    if(!st.stance&&leg.wasStance){ // liftoff: plan next foothold ahead
+      leg.from={x:leg.foot.x,y:leg.foot.y};
+      // predict hip position at touchdown: swing duration ahead
+      var swingDur=(1-g.duty)/p.freq;
+      leg.to=planFootstep(hipX+p.speed*swingDur,p.speed,stanceDur,p.rough);
+    }
+    if(st.stance){leg.foot.y=terrainHeight(leg.foot.x,p.rough)} // planted, terrain-fixed
+    else{leg.foot=swingPos(leg.from,leg.to,st.progress,p.lift)}
+    leg.wasStance=st.stance;leg.state=st;leg.hipX=hipX;
+  });
+  // body height/pitch from terrain under hips + leg length
+  var legLen=state.body==="quad"?0.95:1.05;
+  var front=terrainHeight(state.bodyX+0.55,p.rough),back=terrainHeight(state.bodyX-0.55,p.rough);
+  var bob=0.03*Math.sin(state.phase*Math.PI*4);
+  state.bodyY=(front+back)/2+legLen+bob;
+  state.pitch=Math.atan2(front-back,1.1)*0.6;
+  return state;
+}
+var el={};["body","gait","speed","freq","rough","lift","play","stepBtn","scene","footfall","stats"].forEach(function(id){el[id]=document.getElementById(id)});
+function fillGaits(){
+  el.gait.innerHTML=Object.keys(GAITS[el.body.value]).map(function(k){
+    return '<option value="'+k+'">'+GAITS[el.body.value][k].name+'</option>'}).join("");
+}
+fillGaits();
+var sim=createState("quad","trot");el.gait.value="trot";
+function params(){return{speed:+el.speed.value,freq:+el.freq.value,rough:+el.rough.value,lift:+el.lift.value}}
+function resetSim(){sim=createState(el.body.value,el.gait.value||Object.keys(GAITS[el.body.value])[0]);
+  var p=params();for(var i=0;i<40;i++)stepSim(sim,0.05,p)}
+var COLORS=["#ffd27a","#7fe3a0","#6ec6ff","#ff9db0"];
+function draw(){
+  [["speed","oSpeed"],["freq","oFreq"],["rough","oRough"],["lift","oLift"]].forEach(function(pair){
+    var o=document.getElementById(pair[1]);if(o)o.textContent=el[pair[0]].value});
+  var p=params(),c=el.scene.getContext?el.scene.getContext("2d"):null;
+  if(c){
+    var W=el.scene.width,H=el.scene.height,scale=105,camX=sim.bodyX;
+    function SX(x){return W/2+(x-camX)*scale} function SY(y){return H*0.72-y*scale}
+    var sky=c.createLinearGradient(0,0,0,H);sky.addColorStop(0,"#123a2a");sky.addColorStop(1,"#0b2016");
+    c.fillStyle=sky;c.fillRect(0,0,W,H);
+    c.fillStyle="rgba(255,255,255,.5)";for(var s=0;s<40;s++){c.fillRect((s*197)%W,(s*89)%150,2,2)}
+    // terrain
+    c.beginPath();c.moveTo(0,H);
+    for(var px=0;px<=W;px+=6){var wx=camX+(px-W/2)/scale;c.lineTo(px,SY(terrainHeight(wx,p.rough)))}
+    c.lineTo(W,H);c.closePath();c.fillStyle="#2c5a38";c.fill();
+    c.strokeStyle="#7fe3a0";c.lineWidth=2;c.beginPath();
+    for(var px2=0;px2<=W;px2+=6){var wx2=camX+(px2-W/2)/scale;px2?c.lineTo(px2,SY(terrainHeight(wx2,p.rough))):c.moveTo(px2,SY(terrainHeight(wx2,p.rough)))}
+    c.stroke();
+    var quad=sim.body==="quad",bodyY=sim.bodyY,pitch=sim.pitch;
+    function bodyPt(dx,dy){return{x:SX(sim.bodyX+dx*Math.cos(pitch)-dy*Math.sin(pitch)),y:SY(bodyY+dx*Math.sin(pitch)+dy*Math.cos(pitch))}}
+    // legs (far side dimmer)
+    sim.legs.forEach(function(leg,i){
+      var hipDx=quad?(i<2?0.55:-0.55):0,hip=bodyPt(hipDx,-0.08);
+      var foot={x:SX(leg.foot.x),y:SY(leg.foot.y)};
+      var l1=(quad?0.52:0.55)*scale,l2=(quad?0.52:0.55)*scale;
+      var bend=quad?(i<2?-1:1):1; // front knees back, hind knees forward (schematic)
+      var ik=twoBoneIK(hip,foot,l1,l2,bend);
+      c.strokeStyle=COLORS[i];c.globalAlpha=(i%2===1)?0.45:1;c.lineWidth=7;c.lineCap="round";
+      c.beginPath();c.moveTo(hip.x,hip.y);c.lineTo(ik.knee.x,ik.knee.y);c.lineTo(ik.foot.x,ik.foot.y);c.stroke();
+      c.fillStyle=COLORS[i];c.beginPath();c.arc(ik.foot.x,ik.foot.y,5,0,7);c.fill();c.globalAlpha=1;
+      if(!leg.state.stance){c.strokeStyle="rgba(255,255,255,.35)";c.setLineDash([3,4]);
+        c.beginPath();c.moveTo(ik.foot.x,ik.foot.y);c.lineTo(SX(leg.to.x),SY(leg.to.y));c.stroke();c.setLineDash([]);
+        c.fillStyle="#fff";c.fillText("落腳點",SX(leg.to.x)-14,SY(leg.to.y)-8)}
+    });
+    // body
+    c.save();var bc=bodyPt(0,0.12);c.translate(bc.x,bc.y);c.rotate(-pitch);
+    c.fillStyle=quad?"#e8b06a":"#6ec6ff";
+    if(quad){c.beginPath();c.ellipse(0,0,72,30,0,0,7);c.fill();
+      c.beginPath();c.ellipse(82,-26,24,18,-0.4,0,7);c.fill(); // head
+      c.fillRect(96,-20,20,10); // snout
+      c.beginPath();c.moveTo(-68,-8);c.quadraticCurveTo(-105,-34+Math.sin(sim.time*6)*6,-112,-6);c.lineWidth=7;c.strokeStyle="#e8b06a";c.stroke(); // tail
+      c.fillStyle="#223";c.beginPath();c.arc(88,-30,3.5,0,7);c.fill();
+    }else{c.beginPath();c.ellipse(0,-38,20,44,0.12,0,7);c.fill();
+      c.beginPath();c.arc(8,-98,17,0,7);c.fill(); // head
+      c.strokeStyle="#6ec6ff";c.lineWidth=8;c.lineCap="round"; // arms swing opposite legs
+      var sw=Math.sin(sim.phase*Math.PI*2)*26;
+      c.beginPath();c.moveTo(2,-66);c.lineTo(2+sw,-18);c.stroke();
+      c.globalAlpha=.5;c.beginPath();c.moveTo(2,-66);c.lineTo(2-sw,-18);c.stroke();c.globalAlpha=1}
+    c.restore();
+    c.fillStyle="#dff5e4";c.font="bold 15px sans-serif";
+    c.fillText((quad?"四足":"雙足")+" · "+GAITS[sim.body][sim.gait].name+" · 相位 "+sim.phase.toFixed(2),14,24);
+  }
+  var fc=el.footfall.getContext?el.footfall.getContext("2d"):null;
+  if(fc){
+    var W2=el.footfall.width,H2=el.footfall.height,g=GAITS[sim.body][sim.gait];
+    fc.fillStyle="#102015";fc.fillRect(0,0,W2,H2);
+    var rows=sim.legs.length,rh=(H2-16)/rows;
+    sim.legs.forEach(function(leg,i){
+      fc.fillStyle=COLORS[i];fc.font="13px sans-serif";fc.fillText(LEG_NAMES[sim.body][i],10,16+i*rh+rh/2);
+      for(var cyc=0;cyc<3;cyc++){
+        var start=((g.offsets[i])%1),x0=110+((cyc+ (1-start))%3)/3*(W2-130);
+        // stance interval [offset, offset+duty) mapped over 3 cycles starting at phase 0
+        var s0=(leg.offset),e0=leg.offset+g.duty;
+        [[s0+cyc,e0+cyc]].forEach(function(iv){
+          var a=110+iv[0]/3*(W2-130),b=110+Math.min(3,iv[1])/3*(W2-130);
+          if(a<W2-10){fc.globalAlpha=.9;fc.fillRect(a,10+i*rh,Math.max(3,b-a),rh-8);fc.globalAlpha=1}
+        });
+      }
+    });
+    var nowX=110+sim.phase/3*(W2-130);
+    fc.strokeStyle="#fff";fc.lineWidth=2;fc.beginPath();fc.moveTo(nowX,4);fc.lineTo(nowX,H2-4);fc.stroke();
+    fc.fillStyle="#a9c9b2";fc.fillText("3 個步態週期 · 白線=目前相位",110,H2-2);
+  }
+  var stanceCount=sim.legs.filter(function(l){return l.state&&l.state.stance}).length;
+  el.stats.innerHTML=[["時間 s",sim.time.toFixed(1)],["前進 m",sim.bodyX.toFixed(1)],["總步數",sim.steps],
+    ["支撐中腿數",stanceCount+" / "+sim.legs.length],["Duty factor",GAITS[sim.body][sim.gait].duty],
+    ["步長估計 m",(p.speed/Math.max(0.1,p.freq)).toFixed(2)]]
+    .map(function(s){return '<div class="stat"><span>'+s[0]+'</span><b>'+s[1]+'</b></div>'}).join("");
+}
+var playing=true,last=null;
+function frame(ts){
+  if(playing){if(last!=null)stepSim(sim,Math.min(0.05,(ts-last)/1000),params());last=ts;draw()}
+  if(typeof requestAnimationFrame==="function")requestAnimationFrame(frame);
+}
+el.play.onclick=function(){playing=!playing;last=null;el.play.textContent=playing?"⏸ 暫停":"▶ 播放"};
+el.stepBtn.onclick=function(){stepSim(sim,0.1,params());draw()};
+el.body.onchange=function(){fillGaits();resetSim();draw()};
+el.gait.onchange=function(){resetSim();draw()};
+["speed","freq","rough","lift"].forEach(function(id){el[id].addEventListener("input",draw)});
+resetSim();draw();
+if(typeof requestAnimationFrame==="function")requestAnimationFrame(frame);
+window.__app={terrainHeight:terrainHeight,GAITS:GAITS,phaseState:phaseState,planFootstep:planFootstep,
+  swingPos:swingPos,twoBoneIK:twoBoneIK,createState:createState,stepSim:stepSim,
+  getSim:function(){return sim},draw:draw};
+</script></body></html>
